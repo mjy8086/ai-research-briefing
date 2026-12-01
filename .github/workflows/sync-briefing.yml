@@ -1,0 +1,96 @@
+name: Sync AI Research Briefing from Drive
+
+on:
+  schedule:
+    # KST 10:15, 10:30, 10:45 every day (UTC 01:15, 01:30, 01:45)
+    - cron: '15,30,45 1 * * *'
+    # Backup syncs every 2 hours
+    - cron: '15 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  sync-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pull latest briefing from public Drive folder
+        id: pull
+        run: |
+          python3 - << 'PY'
+          import urllib.request, re, gzip, os
+
+          FOLDER_ID = "1TTe5MUMqiszLUigYkt0zomaiMJYEwTrQ"
+          UA = "Mozilla/5.0 (compatible; GitHub-Actions-Briefing-Sync/1.0)"
+          req = urllib.request.Request(
+              f"https://drive.google.com/embeddedfolderview?id={FOLDER_ID}#list",
+              headers={"User-Agent": UA},
+          )
+          html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="ignore")
+          entries = re.findall(r'id="entry-([a-zA-Z0-9_-]+)".*?class="flip-entry-title">([^<]+)<', html, re.S)
+          briefings = [(title, fid) for fid, title in entries if re.match(r'^briefing-\d{8}-\d{3}\.html\.gz$', title)]
+          briefings.sort()
+          if not briefings:
+              print("No briefing files found.")
+              raise SystemExit(0)
+
+          latest_title, latest_id = briefings[-1]
+          prev = open(".last_synced_briefing").read().strip() if os.path.exists(".last_synced_briefing") else ""
+          print(f"Latest in Drive: {latest_title} ({latest_id}), Previous: {prev}")
+
+          if latest_title == prev and os.path.exists("index.html"):
+              print("Already up to date.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("changed=false\n")
+              raise SystemExit(0)
+
+          dl_url = f"https://drive.usercontent.google.com/download?id={latest_id}&export=download&confirm=t"
+          req2 = urllib.request.Request(dl_url, headers={"User-Agent": UA})
+          gz_bytes = urllib.request.urlopen(req2, timeout=60).read()
+          raw_html = gzip.decompress(gz_bytes).decode("utf-8")
+          assert "AI Research Briefing" in raw_html, "Downloaded file is not a valid briefing HTML"
+
+          with open("index.html", "w", encoding="utf-8") as f:
+              f.write(raw_html)
+          with open(".last_synced_briefing", "w", encoding="utf-8") as f:
+              f.write(latest_title + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("changed=true\n")
+              out.write(f"title={latest_title}\n")
+          print(f"Updated index.html from {latest_title} ({len(raw_html)} chars)")
+          PY
+
+      - name: Commit updated index.html
+        if: steps.pull.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html .last_synced_briefing
+          git commit -m "Auto-sync ${{ steps.pull.outputs.title }}"
+          git push
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '.'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
